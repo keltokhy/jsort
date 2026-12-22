@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The progress line on a terminal shows speed, time left and projected cost, says when the budget will stop the
+  run, and counts each comparison as it is answered, not each round. Needs `jevkit-runtime` 0.4.5.
+
 ## 0.6.0
 
 - Score several descriptions in one run: repeat `-e`, as in jgrep. Every request asks about all of them, so

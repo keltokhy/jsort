@@ -160,7 +160,7 @@ dev = [
 
 [[package]]
 name = "jevkit-runtime"
-version = "0.4.4"
+version = "0.4.5"
 source = { editable = "../jevkit-core" }
 dependencies = [
     { name = "httpx" },
