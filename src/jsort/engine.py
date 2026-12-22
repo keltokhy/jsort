@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from numbers import Integral
 
 import numpy as np
@@ -71,8 +71,29 @@ async def arank(texts: list[str], description: str, jev: Client, *, per_item: in
     not asked, and the run sorts on the answers it has. With images, the texts are `Image`s and the
     question asks about pictures.
     """
-    if not description.strip():
+    return (await arank_all(texts, [description], jev, per_item=per_item, top=top, lowest=lowest, seed=seed,
+                            max_chars=max_chars, concurrency=concurrency, budget=budget, progress=progress,
+                            images=images))[0]
+
+
+async def arank_all(texts: list[str], descriptions: list[str], jev: Client, *, per_item: int = 10,
+                    top: int | None = None, lowest: bool = False, seed: int = 0, max_chars: int = 8000,
+                    concurrency: int = 32, budget: Budget | None = None, progress=None,
+                    images: bool = False) -> list[Ranking]:
+    """Place texts on several scales at once: one Ranking for each description, in the order given.
+
+    Every request shows Jev one pair of texts and asks about all the descriptions, so another scale costs one
+    more question per request and not another reading of both texts. The scales share the pairs, and take turns
+    choosing them: after the opening ring, each round pairs texts that are close on the next description's
+    scale. `top` and `lowest` go by the first description. The other options are arank's.
+    """
+    if isinstance(descriptions, str):
+        raise ValueError("descriptions must be a list of descriptions; arank takes a single one")
+    descriptions = list(descriptions)
+    if not descriptions or not all(d.strip() for d in descriptions):
         raise ValueError("description must not be empty")
+    if len(set(descriptions)) != len(descriptions):
+        raise ValueError("two of the descriptions are the same")
     for name, value, minimum in (("per_item", per_item, 2), ("concurrency", concurrency, 1),
                                  ("max_chars", max_chars, 1), ("top", top, 1)):
         if name == "top" and value is None:
@@ -85,11 +106,11 @@ async def arank(texts: list[str], description: str, jev: Client, *, per_item: in
     items = list(unique)
     n = len(items)
 
-    q = question(description, images)
+    questions = {f"q{d or ''}": question(text, images) for d, text in enumerate(descriptions)}
     schedule = Schedule(n, seed)
     first: list[int] = []
     second: list[int] = []
-    ys: list[float] = []
+    ys: list[list[float]] = [[] for _ in questions]     # for each description, its answers in the order of the pairs
     out = Ranking.unscored(len(texts))
     sem = asyncio.Semaphore(concurrency)
     total = math.ceil(n * per_item / 2)   # the opening ring alone is two comparisons per text
@@ -99,8 +120,9 @@ async def arank(texts: list[str], description: str, jev: Client, *, per_item: in
             if out.fatal or out.over_budget:
                 return None
             try:
-                answer = await jev.ask({"A": items[i], "B": items[j]}, {"q": q}, budget=budget)
-                return i, j, q.value(answer["q"]), answer.origins["q"].get("resolved_model")
+                answer = await jev.ask({"A": items[i], "B": items[j]}, questions, budget=budget)
+                return i, j, [(q.value(answer[qid]), answer.origins[qid].get("resolved_model"))
+                              for qid, q in questions.items()]
             except JevBudgetExceeded:
                 out.over_budget = True
             except JevError as e:
@@ -109,8 +131,9 @@ async def arank(texts: list[str], description: str, jev: Client, *, per_item: in
                 out.fatal = out.fatal or str(e)
             return None
 
-    fitted = Fit(np.zeros(n), 0.0, True)
-    responders: dict[str | None, int] = {}     # which model gave each answer the fit uses; None where that is not known
+    fits = [Fit(np.zeros(n), 0.0, True) for _ in questions]
+    # Which model gave each answer a fit uses; None where that is not known.
+    responders: list[dict[str | None, int]] = [{} for _ in questions]
     active = np.ones(n, dtype=bool)
     scheduled = 0
     while scheduled < total and not (out.fatal or out.over_budget):
@@ -118,18 +141,20 @@ async def arank(texts: list[str], description: str, jev: Client, *, per_item: in
         if out.rounds == 0:
             pairs = schedule.ring(room)
         else:
-            spread = 1 / np.sqrt(information(n, first, second, fitted))
+            leading = fits[(out.rounds - 1) % len(fits)]
+            spread = 1 / np.sqrt(information(n, first, second, leading))
             if top is not None and top < n:
                 settled = schedule.count >= SETTLE
                 # For the bottom, turn the scale over: negate it and swap the two positions, which leaves
                 # every fitted probability as it was.
+                fitted = fits[0]
                 turned = Fit(-fitted.theta, fitted.gamma, True) if lowest else fitted
                 a, b = (second, first) if lowest else (first, second)
-                bar = np.sort(turned.theta - spread)[-top]
-                active = ~settled | (shortfall(n, a, b, ys, turned, bar) < OUT)
+                bar = np.sort(turned.theta - 1 / np.sqrt(information(n, first, second, fitted)))[-top]
+                active = ~settled | (shortfall(n, a, b, ys[0], turned, bar) < OUT)
             # The questions saved on texts that are out of the running go to the ones still in it.
             cap = per_item if top is None else 2 * per_item
-            pairs = schedule.neighbours(fitted.theta, spread, active, room, cap)
+            pairs = schedule.neighbours(leading.theta, spread, active, room, cap)
         if not pairs:
             break
         out.rounds += 1
@@ -139,27 +164,32 @@ async def arank(texts: list[str], description: str, jev: Client, *, per_item: in
             if result is not None:
                 first.append(result[0])
                 second.append(result[1])
-                ys.append(result[2])
-                responders[result[3]] = responders.get(result[3], 0) + 1
-        fitted = fit(n, first, second, ys, start=fitted)
+                for d, (y, responder) in enumerate(result[2]):
+                    ys[d].append(y)
+                    responders[d][responder] = responders[d].get(responder, 0) + 1
+        fits = [fit(n, first, second, ys[d], start=fits[d]) for d in range(len(fits))]
         if progress:
             progress(scheduled, total)
 
-    out.asked = len(ys)
-    if ys:
-        compared = np.bincount(first, minlength=n) + np.bincount(second, minlength=n)
+    out.asked = len(first)
+    rankings = [out, *(replace(out, score=out.score.copy(), se=out.se.copy(), comparisons=out.comparisons.copy(),
+                               errors=list(out.errors)) for _ in fits[1:])]
+    if not first:
+        return rankings
+    compared = np.bincount(first, minlength=n) + np.bincount(second, minlength=n)
+    for d, (ranking, fitted, q) in enumerate(zip(rankings, fits, questions.values())):
         theta = np.where(compared > 0, fitted.theta, np.nan)
         theta -= np.nanmean(theta)
-        se = np.where(compared > 0, standard_errors(n, first, second, ys, fitted), np.nan)
+        se = np.where(compared > 0, standard_errors(n, first, second, ys[d], fitted), np.nan)
         for k, m in enumerate(member):
             if m >= 0:
-                out.score[k], out.se[k], out.comparisons[k] = theta[m], se[m], compared[m]
-        out.lean = float(1 / (1 + math.exp(-fitted.gamma)) - 0.5)
-        out.gamma = float(fitted.gamma)
-        out.reliability = reliability(n, first, second, ys, seed=seed)
-        out.run = {"description": description, "question": q.body(), "model": identity(jev, responders), "max_chars": max_chars,
-                   "per_item": per_item, "seed": seed, "top": top, "texts": shown}
-    return out
+                ranking.score[k], ranking.se[k], ranking.comparisons[k] = theta[m], se[m], compared[m]
+        ranking.lean = float(1 / (1 + math.exp(-fitted.gamma)) - 0.5)
+        ranking.gamma = float(fitted.gamma)
+        ranking.reliability = reliability(n, first, second, ys[d], seed=seed)
+        ranking.run = {"description": descriptions[d], "question": q.body(), "model": identity(jev, responders[d]),
+                       "max_chars": max_chars, "per_item": per_item, "seed": seed, "top": top, "texts": shown}
+    return rankings
 
 
 def rank(texts: list[str], description: str, *, api: str | None = None, model: str | None = None,
@@ -176,6 +206,19 @@ def rank(texts: list[str], description: str, *, api: str | None = None, model: s
     defaults as the command's does, to $JEV_BUDGET, else 1.00. `r.over_budget` says whether it was reached.
     Other options are arank's.
     """
+    return rank_all(texts, [description], api=api, model=model, cache=cache, timeout=timeout, budget=budget,
+                    transport=transport, **options)[0]
+
+
+def rank_all(texts: list[str], descriptions: list[str], *, api: str | None = None, model: str | None = None,
+             cache: bool = True, timeout: float = 15.0, budget: float | Budget | None = None, transport=None,
+             **options) -> list[Ranking]:
+    """Several scales from one run, a Ranking for each description, for little more than the price of one.
+
+        hawkish, confident = jsort.rank_all(statements, ["more hawkish about inflation", "more confident"])
+
+    The options are rank's.
+    """
     from jevkit_runtime import resolve
     from .core import PROVIDERS
 
@@ -184,12 +227,12 @@ def rank(texts: list[str], description: str, *, api: str | None = None, model: s
     budget = budget if isinstance(budget, Budget) else (
         Budget.from_settings(DEFAULT_BUDGET) if budget is None else Budget(budget))
 
-    async def go() -> Ranking:
+    async def go() -> list[Ranking]:
         backend = resolve(PROVIDERS, api, model=model)
         jev = Client(backend, timeout=timeout, concurrency=options.get("concurrency", 32),
                      store=cache, budget=budget, transport=transport)
         try:
-            return await arank(texts, description, jev, **options)
+            return await arank_all(texts, descriptions, jev, **options)
         finally:
             await jev.close()
 

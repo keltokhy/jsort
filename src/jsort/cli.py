@@ -3,6 +3,7 @@
     jsort "more urgent" tickets.txt | head
     jsort -o "more hawkish about inflation" statements.txt
     jsort --csv --field narrative -o --name breadth "drew broader military participation" coups.csv
+    jsort -o -e "more urgent" -e "angrier" -e "more technical" tickets.txt
     jsort --save-scale hawkish.json "more hawkish about inflation" statements.txt
     tail -f captions.txt | jsort --scale hawkish.json -o --keep-order
 
@@ -38,7 +39,7 @@ from jevkit_runtime.stream import ordered_map
 
 from . import __version__
 from .core import PROVIDERS
-from .engine import DEFAULT_BUDGET, Ranking, arank
+from .engine import DEFAULT_BUDGET, Ranking, arank_all
 from .inputs import Record, read, records as read_records
 from .placement import Placement, Placer, aplace, client_for, collect
 from .scale import DEFAULT_ANCHORS, Scale, ScaleError
@@ -50,7 +51,7 @@ SHAKY = 0.8           # below this split-half reliability the order is reported 
 def parser() -> argparse.ArgumentParser:
     ap = Parser(
         prog="jsort", formatter_class=argparse.RawDescriptionHelpFormatter,
-        usage="jsort [options] DESCRIPTION [FILE ...]\n       jsort [options] --scale SCALE [FILE ...]",
+        usage="jsort [options] DESCRIPTION [FILE ...]\n       jsort [options] -o -e DESCRIPTION -e DESCRIPTION ... [FILE ...]\n       jsort [options] --scale SCALE [FILE ...]",
         description="Sort lines along a plain-English dimension, from pairwise comparisons judged by TypeSafe's Jev model.",
         epilog='examples:\n'
                '  jsort "more urgent" tickets.txt | head\n'
@@ -58,10 +59,14 @@ def parser() -> argparse.ArgumentParser:
                '  jsort --top 5 "a more serious safety problem" complaints.txt\n'
                '  jsort --whole -r "easier for a newcomer to read" abstracts/*.txt\n'
                '  jsort --csv --field narrative -o --keep-order "drew broader participation" events.csv\n'
+               '  jsort -o -e "more urgent" -e "angrier" -e "more technical" tickets.txt\n'
                '  jsort --save-scale hawkish.json "more hawkish about inflation" statements.txt\n'
                '  tail -f captions.txt | jsort --scale hawkish.json -o --keep-order\n\n'
                + providers_help(PROVIDERS))
     ap.add_argument("args", nargs="*", help=argparse.SUPPRESS)
+    ap.add_argument("-e", dest="descriptions", action="append", metavar="DESCRIPTION",
+                    help="a description; repeat it to score several in one run for little more than the price of one. "
+                         "The first orders the output, and -o or --json prints every score")
     ap.add_argument("-k", "--per-item", type=int, default=10, metavar="N",
                     help="comparisons each text takes part in (default 10); the run asks about half that many "
                          "questions per text. With --scale, the most comparisons a new text gets, all with anchors")
@@ -71,8 +76,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("-o", "--score", action="store_true",
                     help="put the score and its standard error in the first two tab-separated columns; "
                          "with --csv or --jsonl, add them to each record")
-    ap.add_argument("--name", default="jsort", metavar="NAME",
-                    help="with -o on --csv or --jsonl, call the new fields NAME_score, NAME_se and NAME_n (default jsort)")
+    ap.add_argument("--name", dest="names", action="append", metavar="NAME",
+                    help="with -o on --csv or --jsonl, call the new fields NAME_score, NAME_se and NAME_n (default jsort). "
+                         "With several -e, give one --name for each, or the fields are NAME1_score, NAME2_score and so on")
     ap.add_argument("--keep-order", action="store_true",
                     help="print in input order; with -o this adds scores to a file without rearranging it. "
                          "With --scale, each text prints as soon as it and those before it are placed")
@@ -120,7 +126,9 @@ class Writer:
         self.args, self.out, self.placing = args, out, placing
         # A placed text also says whether it fell beyond the scale's anchors, where its score is best read as a bound,
         # and whether it was placed on fewer comparisons than planned, where it is not the score a full placement gives.
-        self.fields = [f"{args.name}_{s}" for s in ("score", "se", "n") + (("beyond", "partial") if placing else ())]
+        parts = ("score", "se", "n") + (("beyond", "partial") if placing else ())
+        self.fields = [f"{name}_{part}" for name in args.names for part in parts]
+        self.width = len(parts)
         self.header: list[str] | None = None
         self.rows = csv.writer(out, lineterminator="\n") if args.csv and not args.json else None
 
@@ -134,15 +142,25 @@ class Writer:
             self.rows.writerow((header or []) + (self.fields if self.args.score else []))
 
     def text(self, rec: Record, rank: int | None, score: float, se: float, n: int, beyond: int = 0,
-             partial: bool = False) -> None:
-        args, unscored = self.args, math.isnan(score)
-        s = dict(zip(self.fields, (None if unscored else round(float(score), 4),
-                                   None if unscored or (self.placing and math.isnan(se)) else round(float(se), 4),
-                                   int(n), {1: "above", -1: "below"}.get(int(beyond)), None if unscored else bool(partial))))
+             partial: bool = False, others=()) -> None:
+        """One text. `others` is its (rank, score, se, n) on each scale after the first, when -e gave several."""
+        args = self.args
+        values: list = []
+        for sc, e, count in ((score, se, n), *(o[1:] for o in others)):
+            unscored = math.isnan(sc)
+            values += (None if unscored else round(float(sc), 4),
+                       None if unscored or (self.placing and math.isnan(e)) else round(float(e), 4), int(count),
+                       {1: "above", -1: "below"}.get(int(beyond)), None if unscored else bool(partial))[:self.width]
+        s = dict(zip(self.fields, values))
         if args.json:
             obj = {"rank": rank, "score": s[self.fields[0]], "se": s[self.fields[1]], "comparisons": s[self.fields[2]]}
             if self.placing:
                 obj["beyond"], obj["partial"] = s[self.fields[3]], s[self.fields[4]]
+            if others:
+                ranks = (rank, *(o[0] for o in others))
+                obj["scales"] = [
+                    {"description": d, "rank": r, "score": values[at], "se": values[at + 1], "comparisons": values[at + 2]}
+                    for d, r, at in zip(args.descriptions, ranks, range(0, len(values), self.width))]
             obj |= {"file": rec.file, "line": rec.lineno}
             if not args.whole:
                 obj["text"] = rec.text if args.csv else rec.original
@@ -163,27 +181,35 @@ class Writer:
                 body = ((f"{rec.file}:" if args.with_filename and not whole else "")
                         + (f"{rec.lineno}:" if args.line_number and not whole else "") + rec.original)
                 if args.score:
-                    body = f"{_number(score, 2)}\t{_number(se, 2)}\t{body}"
+                    scores = ((score, se), *(o[1:3] for o in others))
+                    body = "".join(f"{_number(x, 2)}\t{_number(e, 2)}\t" for x, e in scores) + body
             self.out.write(body + ("\n\n" if args.para else "\n"))
 
 
-def write(records: list[Record], header: list[str] | None, ranking: Ranking, order: list[int], args, out) -> None:
-    ranks = {i: r for r, i in enumerate(ranking.order(), 1) if not math.isnan(ranking.score[i])}   # 1 is the highest, with or without -r
+def write(records: list[Record], header: list[str] | None, rankings: list[Ranking], order: list[int], args, out) -> None:
+    ranking = rankings[0]
+    ranks = [{i: place for place, i in enumerate(r.order(), 1) if not math.isnan(r.score[i])}   # 1 is the highest, with or without -r
+             for r in rankings]
     placing = isinstance(ranking, Placement)
     writer = Writer(args, out, placing)
     writer.start(header)
     for i in order:
-        writer.text(records[i], ranks.get(i), ranking.score[i], ranking.se[i], ranking.comparisons[i],
-                    ranking.beyond[i] if placing else 0, bool(ranking.partial[i]) if placing else False)
+        writer.text(records[i], ranks[0].get(i), ranking.score[i], ranking.se[i], ranking.comparisons[i],
+                    ranking.beyond[i] if placing else 0, bool(ranking.partial[i]) if placing else False,
+                    [(at.get(i), r.score[i], r.se[i], r.comparisons[i]) for at, r in zip(ranks[1:], rankings[1:])])
     out.flush()
 
 
-def summary(records: list[Record], ranking: Ranking) -> str:
+def summary(records: list[Record], rankings: list[Ranking]) -> str:
+    ranking = rankings[0]
     parts = [f"{len(records):,} texts, {ranking.asked:,} comparisons in {ranking.rounds} rounds"]
-    if ranking.reliability is not None:
-        parts.append(f"reliability {ranking.reliability:.2f}")
+    if len(rankings) > 1:
+        parts[0] += f" on {len(rankings)} scales"
+    if any(r.reliability is not None for r in rankings):
+        parts.append("reliability " + ", ".join("unknown" if r.reliability is None else f"{r.reliability:.2f}"
+                                                for r in rankings))
     if ranking.asked:
-        parts.append(f"first-position lean {ranking.lean:+.2f}")
+        parts.append("first-position lean " + ", ".join(f"{r.lean:+.2f}" for r in rankings))
     return "; ".join(parts)
 
 
@@ -251,11 +277,22 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
             print(f"jsort: {files[0]!r} is neither a file nor the description of {args.scale}, which is "
                   f"{description!r}; with --scale the description comes from the scale", file=err)
             return 2
+        if args.descriptions:
+            print("jsort: -e cannot be combined with --scale, which supplies the description", file=err)
+            return 2
+        args.descriptions = [description]
+    elif args.descriptions:
+        description, files = args.descriptions[0], args.args
     elif not args.args:
         ap.print_usage(err)
         return 2
     else:
         description, files = args.args[0], args.args[1:]
+        args.descriptions = [description]
+    several = len(args.descriptions) > 1
+    names = args.names or ["jsort"]
+    # One name for several scales is a prefix they number: jsort1, jsort2.
+    args.names = [f"{names[0]}{d}" for d in range(1, len(args.descriptions) + 1)] if several and len(names) == 1 else names
     try:
         budget = budget_from_args(args)
     except JevFatal as e:
@@ -265,7 +302,11 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
     if args.max_chars is None:
         args.max_chars = scale.max_chars if scale else 8000
     for valid, message in (
-        (bool(description.strip()), "the description is empty"),
+        (all(d.strip() for d in args.descriptions), "the description is empty"),
+        (len(set(args.descriptions)) == len(args.descriptions), "two of the -e descriptions are the same"),
+        (not several or args.score or args.json, "several -e need -o or --json to print their scores; only the first "
+         "orders the output"),
+        (not (several and args.save_scale), "--save-scale saves one scale, so it takes one description"),
         (args.per_item >= 2, "-k takes 2 or more comparisons per text; the first round alone gives every text two"),
         (args.top is None or args.top >= 1, "--top takes 1 or more"),
         (args.seed >= 0, "--seed takes 0 or more"),
@@ -276,7 +317,10 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         (not (args.whole and args.para), "--whole and --para cannot be combined"),
         (not args.whole or bool(files), "--whole sorts files, so it needs file names"),
         (not (args.top and args.keep_order), "--top and --keep-order cannot be combined"),
-        (args.name.isidentifier(), "--name must be a plain word, since it becomes part of a column name"),
+        (all(name.isidentifier() for name in args.names),
+         "--name must be a plain word, since it becomes part of a column name"),
+        (len(args.names) == len(args.descriptions), "give one --name for each description, or a single one to number"),
+        (len(set(args.names)) == len(args.names), "two of the --name names are the same"),
         (not (args.scale and args.save_scale), "--save-scale saves the scale a run fits, and a --scale run fits none"),
         (not (args.top and args.save_scale), "--save-scale and --top cannot be combined: --top stops asking about texts "
          "that are out of the running, which leaves the far end of the scale too poorly measured to anchor anything"),
@@ -320,7 +364,7 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
     if not records:
         if args.csv and header is not None and not args.json:
             try:
-                write([], header, Placement.unscored(0) if placing else Ranking.unscored(0), [], args, out)     # a header with no rows is still a CSV
+                write([], header, [Placement.unscored(0) if placing else Ranking.unscored(0)], [], args, out)     # a header with no rows is still a CSV
             except BrokenPipeError:
                 pass
         return 2 if problems else 0
@@ -348,13 +392,13 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         if not any(t.strip() and t not in anchored for t in shown):
             work = None       # nothing to ask, so no key is needed either: an anchor's score is in the file
         else:
-            async def work() -> Ranking:
+            async def work() -> list[Ranking]:
                 nonlocal jev
                 jev = client()
                 try:
-                    return await aplace(texts, scale, jev, per_item=args.per_item, seed=args.seed,
-                                        max_chars=args.max_chars, concurrency=args.concurrency,
-                                        any_model=args.any_model, progress=progress)
+                    return [await aplace(texts, scale, jev, per_item=args.per_item, seed=args.seed,
+                                         max_chars=args.max_chars, concurrency=args.concurrency,
+                                         any_model=args.any_model, progress=progress)]
                 finally:
                     await jev.close()
     elif len({t for t in shown if t.strip()}) < 2:
@@ -366,23 +410,23 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
             print(f"jsort: {e}", file=err)
             return 2
 
-        async def work() -> Ranking:
+        async def work() -> list[Ranking]:
             try:
-                return await arank(texts, description, jev, per_item=args.per_item, top=args.top, lowest=args.reverse,
-                                   seed=args.seed, max_chars=args.max_chars, concurrency=args.concurrency,
-                                   progress=progress, images=images)
+                return await arank_all(texts, args.descriptions, jev, per_item=args.per_item, top=args.top,
+                                       lowest=args.reverse, seed=args.seed, max_chars=args.max_chars,
+                                       concurrency=args.concurrency, progress=progress, images=images)
             finally:
                 await jev.close()
 
     if work is None and placing:
         known = {a.text: a for a in scale.anchors}
-        ranking = collect([(known[t].score, known[t].se, known[t].comparisons, 0, False) if t in known
-                           else (math.nan, math.nan, 0, 0, False) for t in shown], scale)
+        rankings = [collect([(known[t].score, known[t].se, known[t].comparisons, 0, False) if t in known
+                           else (math.nan, math.nan, 0, 0, False) for t in shown], scale)]
     elif work is None:
-        ranking = Ranking.unscored(len(texts))
+        rankings = [Ranking.unscored(len(texts)) for _ in args.descriptions]
     else:
         try:
-            ranking = asyncio.run(work())
+            rankings = asyncio.run(work())
         except (JevFatal, ScaleError) as e:     # no key for the scale's API, or a model the scale was not built with
             print(f"jsort: {e}", file=err)
             return 2
@@ -392,6 +436,7 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         if show_stats and err.isatty():
             print("\r\033[K", end="", file=err)
 
+    ranking = rankings[0]     # its order is the output's; what the run asked and spent is the same for all of them
     verb = "placed" if placing else "sorted"
     if ranking.fatal:
         print(f"jsort: {ranking.fatal}", file=err)
@@ -422,7 +467,7 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
             order = [i for i in order if shown[i].strip()]
         order = order[:args.top]
     try:
-        write(records, header, ranking, order, args, out)
+        write(records, header, rankings, order, args, out)
     except BrokenPipeError:
         pass
 
@@ -433,8 +478,11 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
                   unscored=unscored if jev is not None or placing else 0, beyond=beyond, budget=budget,
                   unverified=ranking.unverified if placing else 0,
                   partial=int(ranking.partial.sum()) if placing else 0, err=err)
-    if ranking.reliability is not None and ranking.reliability < SHAKY:
-        print(f"jsort: reliability {ranking.reliability:.2f}: two halves of the comparisons give different orders. "
+    for text, r in zip(args.descriptions, rankings):
+        if r.reliability is None or r.reliability >= SHAKY:
+            continue
+        on = f" on {text!r}" if several else ""
+        print(f"jsort: reliability {r.reliability:.2f}{on}: two halves of the comparisons give different orders. "
               "Raise -k, or reword the description so that any two of these texts can be compared on it", file=err)
     if saved is not None and saved.fit["eligible"] < saved.fit["texts"]:
         print(f"jsort: the run stopped early, so only {saved.fit['eligible']:,} of the {saved.fit['texts']:,} texts had the "
@@ -444,16 +492,16 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         print(f"jsort: saved {len(saved.anchors):,} anchors from {_number(saved.span[0], 2)} to "
               f"{_number(saved.span[1], 2)} in {args.save_scale}", file=err)
     if jev is not None:
-        record(run, jev, args, description, err)
+        record(run, jev, args, args.descriptions if several else description, err)
     if show_stats and jev is not None:
         line = (f"{len(records):,} texts placed against {len(scale.anchors):,} anchors, {ranking.asked:,} comparisons"
-                if placing else summary(records, ranking))
+                if placing else summary(records, rankings))
         print(f"jsort: {line}; {stats_line(jev, time.perf_counter() - t0)}", file=err)
     failed = problems or ranking.errors or ranking.over_budget or ranking.fatal or (args.save_scale and saved is None)
     return 2 if failed else 0
 
 
-def record(run: Run, jev: Client, args, description: str, err) -> None:
+def record(run: Run, jev: Client, args, description: str | list[str], err) -> None:
     """The run's record: warnings a person should see, and the file --record asked for."""
     kept = run.record(jev, fields={"description": description, "per_item": args.per_item, "seed": args.seed,
                                    "max_chars": args.max_chars, "top": args.top, "scale": args.scale})

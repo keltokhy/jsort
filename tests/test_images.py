@@ -90,3 +90,11 @@ def test_a_provider_without_images_stops_with_a_clear_error(tmp_path):
     files = [picture(tmp_path / f"p{red}.png", red) for red in (60, 220)]
     code, _, err, fake = jsort(["--api", "laya", "redder", *files])
     assert code == 2 and "laya does not read images" in err and fake.bodies == []
+
+
+def test_pictures_can_be_scored_on_several_descriptions(tmp_path):
+    files = [picture(tmp_path / f"p{red}.png", red) for red in (60, 220, 140)]
+    code, out, err, fake = jsort(["-o", "-e", "redder", "-e", "brighter", *files])
+    assert code == 0, err
+    assert [row.split("\t")[4] for row in out.splitlines()] == [files[1], files[2], files[0]]
+    assert all("picture in A" in q["instructions"] for b in fake.bodies for q in b["questions"].values())
