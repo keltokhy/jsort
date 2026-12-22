@@ -93,6 +93,7 @@ jsort --whole "of more general interest" abstracts/*.txt     # whole files; prin
 jsort --jsonl --field event.message "angrier" events.jsonl   # full records come back, sorted
 jsort --csv --field narrative -o --keep-order --name breadth \
       "drew broader participation" events.csv > scored.csv    # add a variable, keep the row order
+jsort -o -e "more urgent" -e "angrier" tickets.txt           # two scores each, sorted by the first
 jsort --json "more urgent" tickets.txt                       # rank, score, se and source line
 jsort --save-scale hawkish.json "more hawkish about inflation" statements.txt   # sort, and keep the scale
 jsort --scale hawkish.json -o september.txt                  # place new texts on the saved scale
@@ -100,11 +101,12 @@ jsort --scale hawkish.json -o september.txt                  # place new texts o
 
 | Option | Meaning |
 |---|---|
+| `-e DESCRIPTION` | A description. Repeat it to score several in one run; the first orders the output. See [Several descriptions](#several-descriptions). |
 | `-k N` | Comparisons each text takes part in. Default 10, minimum 2. The run asks about N/2 questions per text. With `--scale`, the comparisons each new text gets, all of them with anchors. |
 | `--top N` | Print only the top N. Texts that are clearly out of the running stop being asked about, and their questions go to the contenders. With `-r` it is the bottom N that is hunted and printed. |
 | `-r` | Lowest first. |
 | `-o` | Put the score and its standard error in the first two tab-separated columns. With `--csv` or `--jsonl`, add `jsort_score`, `jsort_se` and `jsort_n` to each record. |
-| `--name NAME` | Call those fields `NAME_score`, `NAME_se` and `NAME_n`, so that one file can carry several scales. |
+| `--name NAME` | Call those fields `NAME_score`, `NAME_se` and `NAME_n`, so that one file can carry several scales. With several `-e`, give one `--name` for each; a single name is numbered, as `NAME1_score`. |
 | `--keep-order` | Print in input order. With `-o` this adds scores to a file without rearranging it. With `--scale`, each text prints as soon as it and the texts before it are placed. |
 | `-n`, `-H` | Prefix each line with its line number or file name. |
 | `--json` | One JSON object per text: `rank`, `score`, `se`, `comparisons`, `file`, `line`, `text`. |
@@ -134,6 +136,37 @@ jsort refuses to write over a column or JSON field that already exists; pick ano
 Write the description as a comparative: "more urgent", "easier to read", "drew broader military
 participation". It goes into one question, `Text A ranks higher than text B on this criterion:
 "..."`, so anything that completes that sentence sensibly will work.
+
+## Several descriptions
+
+Reading the two texts is nearly all of what a comparison costs, so one request can ask about several
+descriptions for little more than the price of one. Repeat `-e`:
+
+```bash
+jsort -o -e "more urgent" -e "angrier" -e "more technical" tickets.txt     # three scores and errors per line
+jsort --csv --field narrative -o --keep-order -e "drew broader participation" --name breadth \
+      -e "more violent" --name violence events.csv > scored.csv            # two variables, one run
+```
+
+The first description orders the output, and `-r` and `--top` go by it. `-o` prints a score and a standard
+error for each, in the order given, and `--json` adds a `scales` list. Each description gets its own fit,
+its own reliability and its own first-position lean. `--scale` and `--save-scale` take one description.
+
+The scales share their pairs and take turns choosing them, so each has fewer comparisons between its own
+near neighbours than it would in a run to itself. That costs very little. On the 300 excerpts of the
+[readability benchmark](#how-well-does-it-work) (`bench/several.py`, 2026-12-22, Jev 1.13 through
+TypeSafe's API), three descriptions in one run took 1,500 requests in place of 4,500:
+
+| Description | Reliability, own run | Reliability, shared run | r, own run with shared run | r, own run with another seed |
+|---|---:|---:|---:|---:|
+| easier to read | 0.984 | 0.982 | 0.990 | 0.991 |
+| more emotionally intense | 0.979 | 0.976 | 0.991 | 0.990 |
+| more technical or scientific | 0.982 | 0.977 | 0.991 | 0.994 |
+
+A shared run differs from a separate one about as much as two separate runs with different seeds differ.
+Against the teachers, "easier to read" scored r = 0.828 shared and 0.827 alone. On 100 of these pairs, a
+request with all three questions billed 6% more tokens than a request with one. On 100 single
+sentences, where the questions are a larger part of the request, three descriptions billed 13% more than one.
 
 ## What the numbers mean
 
@@ -331,6 +364,9 @@ p.beyond                                     # +1 above every anchor, -1 below, 
 p.partial                                    # True where a text was cut short of its comparisons
 ```
 
+`jsort.rank_all(statements, ["more hawkish about inflation", "more confident"])` scores several descriptions
+in one run and returns a ranking for each, in order; `jsort.arank_all` is the coroutine.
+
 `r.scale()` raises `jsort.ScaleError` for a run that used `top`, for one that stopped before two texts
 were measured well enough to anchor anything, and for a fit whose answers do not all name one model.
 `jsort.place` raises it for a scale it cannot read, one that cannot name its model, or a model the
@@ -502,6 +538,7 @@ every statement. Jev remains the default.
 uv sync && uv run pytest              # offline: a fake API, no key
 uv run python bench/simulate.py       # offline: a simulated judge with a known scale, sorting and placing
 uv run python bench/probe.py          # live, under a cent: which question shape to use
+uv run python bench/several.py        # live, about thirty cents: several descriptions in one run, after the next line's prepare
 uv run --group bench python bench/readability.py prepare && uv run --group bench python bench/readability.py run
 ```
 
@@ -535,7 +572,7 @@ unaffected by this source migration.
 
 From the core checkout, `python scripts/dev.py setup`, `check`, and `wheel-check`
 set up and validate all five consumers in separate environments.
-CI checks out core tag `v0.3.2`. Prompts, question construction, and budget policies
+CI checks out core tag `v0.4.4`. Prompts, question construction, and budget policies
 remain in this repository; answer identity, the answer store, transport, and metering
 are the runtime's. Runtime 0.2 keys and stores answers differently from 0.1, so a cache
 written by an earlier version is re-asked once after upgrading.

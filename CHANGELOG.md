@@ -1,10 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
+- Score several descriptions in one run: repeat `-e`, as in jgrep. Every request asks about all of them, so
+  each one after the first costs only its question: on 170-word excerpts three descriptions cost about 6%
+  more than one, and 13% more on single sentences. The first orders the output; `-o` and `--json` print every score, and `--name` can be given
+  once for each. In Python, `jsort.rank_all` and `arank_all` return a `Ranking` for each description.
+  `bench/several.py` checks the scales against runs of their own.
+- `-e` also gives a single description. Output and questions for one description are unchanged.
 - Images, experimental: PNG and JPEG files sort by what their pictures show, with a question about
   pictures. A run sorts images or texts, not both; `--scale` and `--save-scale` refuse images for now.
-  Needs `jevkit-runtime` 0.4.3 and the new `images` extra (`jev-sort[images]`).
+  Needs the new `images` extra (`jev-sort[images]`).
+- Needs `jevkit-runtime` 0.4.4, which no longer sends requests one at a time during an outage when the run
+  has a budget.
 
 ## 0.5.1
 

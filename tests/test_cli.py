@@ -335,3 +335,118 @@ def test_python_options_are_rejected_before_billing(options):
     with pytest.raises(ValueError):
         jsort.rank(LINES[:3], "x", transport=httpx.MockTransport(fake), **options)
     assert fake.bodies == []
+
+
+# ---- several descriptions in one run ----------------------------------------------------------------
+
+
+class Several(Fake):
+    """`up` ranks by a text's number and `down` by its negative; anything else is an even matchup."""
+
+    async def __call__(self, request):
+        response = await super().__call__(request)
+        body, data = json.loads(request.content), json.loads(response.content)
+        for qid, q in body["questions"].items():
+            p = data["answers"][qid]["noul"]
+            data["answers"][qid]["noul"] = p if '"up"' in q["instructions"] else 1 - p if '"down"' in q["instructions"] else 0.5
+        return httpx.Response(200, json=data)
+
+
+def lines(tmp_path):
+    return write(tmp_path, "v.txt", "".join(f"v={v}\n" for v in VALUES))
+
+
+def test_several_descriptions_share_their_requests_and_the_first_orders_the_output(tmp_path):
+    path = lines(tmp_path)
+    code, out, err, fake = run(["-o", "--stats", "-e", "up", "-e", "down", path], Several())
+    assert code == 0, err
+    rows = [line.split("\t") for line in out.splitlines()]
+    assert [r[4] for r in rows] == [f"v={v}" for v in sorted(VALUES, reverse=True)]
+    assert float(rows[0][0]) > float(rows[-1][0]) and float(rows[0][2]) < float(rows[-1][2])
+    assert all(len(b["questions"]) == 2 for b in fake.bodies)
+    assert len(fake.bodies) <= len(VALUES) * 10 / 2      # -k is the number of requests a text is in, not one per scale
+    assert "on 2 scales; reliability " in err
+
+    code, out, _, _ = run(["-r", "--top", "2", "-o", "-e", "up", "-e", "down", path], Several())
+    assert code == 0 and [line.split("\t")[4] for line in out.splitlines()] == ["v=-3.1", "v=-2.6"]
+
+
+def test_one_e_is_the_same_run_as_a_plain_description(tmp_path):
+    path = lines(tmp_path)
+    _, plain, _, first = run(["-o", "up", path], Several())
+    code, out, _, again = run(["-o", "-e", "up", path], Several())
+    assert code == 0 and out == plain and first.bodies and not again.bodies
+
+
+@pytest.mark.parametrize("names,expected", [
+    ([], ["jsort1", "jsort2"]), (["--name", "x"], ["x1", "x2"]), (["--name", "rise", "--name", "fall"], ["rise", "fall"]),
+])
+def test_each_scale_gets_its_own_columns(tmp_path, names, expected):
+    path = write(tmp_path, "v.csv", "id,t\n" + "".join(f"{i},v={v}\n" for i, v in enumerate(VALUES)))
+    code, out, err, _ = run(["--csv", "--field", "t", "-o", "--keep-order", *names, "-e", "up", "-e", "down", path], Several())
+    assert code == 0, err
+    rows = list(csv.DictReader(io.StringIO(out)))
+    assert list(rows[0]) == ["id", "t"] + [f"{n}_{part}" for n in expected for part in ("score", "se", "n")]
+    high = max(rows, key=lambda r: float(r[f"{expected[0]}_score"]))
+    low = min(rows, key=lambda r: float(r[f"{expected[1]}_score"]))
+    assert high["t"] == low["t"] == "v=4.0"
+
+
+def test_a_column_of_a_later_scale_is_not_written_over(tmp_path):
+    path = write(tmp_path, "v.csv", "t,fall_se\nv=1,0\nv=2,0\n")
+    code, _, err, fake = run(["--csv", "--field", "t", "-o", "--name", "rise", "--name", "fall", "-e", "up", "-e", "down", path])
+    assert code == 2 and "fall_se" in err and not fake.bodies
+
+
+def test_json_lists_every_scale_only_when_there_are_several(tmp_path):
+    path = lines(tmp_path)
+    _, out, _, _ = run(["--json", "-e", "up", "-e", "down", path], Several())
+    top = json.loads(out.splitlines()[0])
+    assert top["rank"] == 1 and [(s["description"], s["rank"]) for s in top["scales"]] == [("up", 1), ("down", len(VALUES))]
+    assert top["score"] == top["scales"][0]["score"] and top["se"] == top["scales"][0]["se"]
+    _, out, _, _ = run(["--json", "up", path], Several())
+    assert "scales" not in json.loads(out.splitlines()[0])
+
+
+def test_an_unsteady_scale_is_named(tmp_path):
+    """Even matchups everywhere: no order on `noise`, while `up` stays steady."""
+    path = lines(tmp_path)
+
+    class Noisy(Several):
+        async def __call__(self, request):
+            data = json.loads((await super().__call__(request)).content)
+            for qid, q in json.loads(request.content)["questions"].items():
+                if '"noise"' in q["instructions"]:
+                    data["answers"][qid]["noul"] = 0.9 if len(self.bodies) % 2 else 0.1
+            return httpx.Response(200, json=data)
+
+    code, _, err, _ = run(["-o", "-e", "up", "-e", "noise", path], Noisy())
+    assert code == 0 and "on 'noise': two halves" in err and "on 'up'" not in err
+
+
+@pytest.mark.parametrize("argv,message", [
+    (["-e", "up", "-e", "down"], "need -o or --json"),
+    (["-o", "-e", "up", "-e", "up"], "the same"),
+    (["-o", "-e", "up", "-e", " "], "empty"),
+    (["-o", "-e", "up", "-e", "down", "--save-scale", "s.json"], "one description"),
+    (["-o", "-e", "up", "-e", "down", "-e", "x", "--name", "a", "--name", "b"], "one --name for each"),
+    (["-o", "-e", "up", "-e", "down", "--name", "a", "--name", "a"], "names are the same"),
+])
+def test_combinations_that_make_no_sense_are_refused_before_any_call(tmp_path, argv, message):
+    code, out, err, fake = run([*argv, lines(tmp_path)])
+    assert code == 2 and message in err and not out and not fake.bodies
+
+
+def test_rank_all_returns_a_ranking_with_its_own_scale_for_each_description():
+    texts = [f"v={v}" for v in VALUES]
+    up, down = jsort.rank_all(texts, ["up", "down"], transport=httpx.MockTransport(Several()))
+    assert up.order() == down.order(reverse=True) and up.asked == down.asked
+    assert [r.scale().description for r in (up, down)] == ["up", "down"]
+    with pytest.raises(ValueError, match="list"):
+        jsort.rank_all(texts, "up")
+
+
+def test_a_stop_at_the_budget_leaves_every_scale_the_same_answers():
+    texts = [f"v={v}" for v in VALUES]
+    rankings = jsort.rank_all(texts, ["up", "down"], budget=0.01, transport=httpx.MockTransport(Several(cost=0.001)))
+    assert all(r.over_budget and r.asked == 10 for r in rankings)
