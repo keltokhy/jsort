@@ -141,3 +141,9 @@ def test_zero_concurrency_raises_instead_of_hanging():
 def test_invalid_budgets_fail_before_any_request(budget):
     with pytest.raises(ValueError, match="budget"):
         Budget(budget)
+
+
+def test_progress_counts_each_comparison_as_it_is_answered():
+    seen = []
+    result, _ = run(ChargedEndpoint(0.0001), per_item=4, progress=lambda done, total: seen.append((done, total)))
+    assert result.asked == 80 and seen == [(i, 80) for i in range(1, 81)]

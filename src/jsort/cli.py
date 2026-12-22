@@ -23,7 +23,7 @@ import os
 import sys
 import time
 
-from jevkit_runtime import Budget, Client, JevFatal, Run
+from jevkit_runtime import Budget, Client, JevFatal, Progress, Run
 from jevkit_runtime.cli import (
     Parser,
     UsageError,
@@ -382,10 +382,7 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
     jev = None
     t0 = time.perf_counter()
 
-    def progress(done: int, total: int) -> None:
-        if show_stats and err.isatty():
-            print(f"\rjsort: {done:,} of {total:,} texts placed" if placing else
-                  f"\rjsort: {done:,} of about {total:,} comparisons", end="", file=err, flush=True)
+    live = Progress("jsort", unit="texts" if placing else "comparisons", err=err, show=show_stats)
 
     if placing:
         anchored = {a.text for a in scale.anchors}
@@ -395,10 +392,11 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
             async def work() -> list[Ranking]:
                 nonlocal jev
                 jev = client()
+                live.attach(jev)
                 try:
                     return [await aplace(texts, scale, jev, per_item=args.per_item, seed=args.seed,
                                          max_chars=args.max_chars, concurrency=args.concurrency,
-                                         any_model=args.any_model, progress=progress)]
+                                         any_model=args.any_model, progress=live.update)]
                 finally:
                     await jev.close()
     elif len({t for t in shown if t.strip()}) < 2:
@@ -409,12 +407,13 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         except JevFatal as e:
             print(f"jsort: {e}", file=err)
             return 2
+        live.attach(jev)
 
         async def work() -> list[Ranking]:
             try:
                 return await arank_all(texts, args.descriptions, jev, per_item=args.per_item, top=args.top,
                                        lowest=args.reverse, seed=args.seed, max_chars=args.max_chars,
-                                       concurrency=args.concurrency, progress=progress, images=images)
+                                       concurrency=args.concurrency, progress=live.update, images=images)
             finally:
                 await jev.close()
 
@@ -426,15 +425,14 @@ def main(argv: list[str] | None = None, *, transport=None, out=None, err=None) -
         rankings = [Ranking.unscored(len(texts)) for _ in args.descriptions]
     else:
         try:
-            rankings = asyncio.run(work())
+            with live:
+                rankings = asyncio.run(work())
         except (JevFatal, ScaleError) as e:     # no key for the scale's API, or a model the scale was not built with
             print(f"jsort: {e}", file=err)
             return 2
         except KeyboardInterrupt:
             print(f"\njsort: interrupted; {jev.meter.summary()}" if jev else "\njsort: interrupted", file=err)
             return 130
-        if show_stats and err.isatty():
-            print("\r\033[K", end="", file=err)
 
     ranking = rankings[0]     # its order is the output's; what the run asked and spent is the same for all of them
     verb = "placed" if placing else "sorted"

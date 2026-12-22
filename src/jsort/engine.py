@@ -131,6 +131,17 @@ async def arank_all(texts: list[str], descriptions: list[str], jev: Client, *, p
                 out.fatal = out.fatal or str(e)
             return None
 
+    answered = 0
+
+    async def counted(i: int, j: int):
+        nonlocal answered
+        try:
+            return await compare(i, j)
+        finally:
+            answered += 1
+            if progress:
+                progress(answered, total)
+
     fits = [Fit(np.zeros(n), 0.0, True) for _ in questions]
     # Which model gave each answer a fit uses; None where that is not known.
     responders: list[dict[str | None, int]] = [{} for _ in questions]
@@ -160,7 +171,7 @@ async def arank_all(texts: list[str], descriptions: list[str], jev: Client, *, p
         out.rounds += 1
         scheduled += len(pairs)
         # The client's budget sets each comparison's price aside before it goes out, so the round can go at once.
-        for result in await asyncio.gather(*(compare(i, j) for i, j in pairs)):
+        for result in await asyncio.gather(*(counted(i, j) for i, j in pairs)):
             if result is not None:
                 first.append(result[0])
                 second.append(result[1])
@@ -168,8 +179,6 @@ async def arank_all(texts: list[str], descriptions: list[str], jev: Client, *, p
                     ys[d].append(y)
                     responders[d][responder] = responders[d].get(responder, 0) + 1
         fits = [fit(n, first, second, ys[d], start=fits[d]) for d in range(len(fits))]
-        if progress:
-            progress(scheduled, total)
 
     out.asked = len(first)
     rankings = [out, *(replace(out, score=out.score.copy(), se=out.se.copy(), comparisons=out.comparisons.copy(),
